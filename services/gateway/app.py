@@ -9,6 +9,8 @@
      无名额直接回 503；
    - 重试最多一次；扣名额后即便重试超时/失败，名额也不退回；
    - 首发与重试共用同一查询时限，到期返回 504；
+   - 名额按轮次记账：查询在网关受理时领取轮次号，清零立即开启新轮次，
+     旧轮次的成功不补额、也不能消耗新名额，在途重试照常结束；
 3. 提供并发查询作业接口与上游管理代理，供网页展示实际转发和剩余名额。
 """
 
@@ -102,7 +104,7 @@ def _attempt_forward(query_id: str, attempt: int, deadline: float) -> dict:
     return entry
 
 
-def _run_query(query_id: str, deadline_seconds: float) -> dict:
+def _run_query(query_id: str, deadline_seconds: float, generation: int) -> dict:
     deadline = time.monotonic() + deadline_seconds
     attempts: list[dict] = []
 
@@ -112,44 +114,62 @@ def _run_query(query_id: str, deadline_seconds: float) -> dict:
 
     if first["outcome"] == "response":
         if first["status"] == 200:
-            budget.record_first_200()
+            # 按受理时的轮次记账：清零后返回的旧首发 200 照常返回，
+            # 但不计入新一轮的补额累计。
+            budget.record_first_200(generation)
             return {"query_id": query_id, "result": "ok", "status": 200,
-                    "attempts": attempts, "budget": budget.state()}
+                    "generation": generation, "attempts": attempts,
+                    "budget": budget.state()}
         if first["status"] != 503:
             # 其它状态码透传，不重试、不产生名额
             return {"query_id": query_id, "result": "passthrough",
-                    "status": first["status"], "attempts": attempts,
-                    "budget": budget.state()}
+                    "status": first["status"], "generation": generation,
+                    "attempts": attempts, "budget": budget.state()}
         # 首发 503，落到下面的重试判断
     elif first["outcome"] in ("timeout", "deadline"):
         return {"query_id": query_id, "result": "timeout", "status": 504,
-                "attempts": attempts, "budget": budget.state()}
+                "generation": generation, "attempts": attempts,
+                "budget": budget.state()}
     else:
         return {"query_id": query_id, "result": "bad_gateway", "status": 502,
-                "attempts": attempts, "budget": budget.state()}
+                "generation": generation, "attempts": attempts,
+                "budget": budget.state()}
 
     # —— 首发 503：时限未到且有名额才重试 ——
     if time.monotonic() >= deadline:
         return {"query_id": query_id, "result": "deadline_before_retry",
-                "status": 504, "attempts": attempts, "budget": budget.state()}
+                "status": 504, "generation": generation, "attempts": attempts,
+                "budget": budget.state()}
 
-    if not budget.try_consume():
+    acquired = budget.consume(generation)
+    if acquired == "stale":
+        # 旧首发在清零后才回 503：不消耗新一轮名额，也不发起新重试。
+        # 查询尚未到期，直接按上游结果返回 503。
+        return {"query_id": query_id, "result": "stale_503", "status": 503,
+                "generation": generation, "attempts": attempts,
+                "budget": budget.state()}
+    if acquired == "empty":
         return {"query_id": query_id, "result": "no_token_503", "status": 503,
-                "attempts": attempts, "budget": budget.state()}
+                "generation": generation, "attempts": attempts,
+                "budget": budget.state()}
 
-    # 名额在“发起重试时”扣除；之后无论结果如何都不退回
+    # 名额在“发起重试时”扣除；之后无论结果如何都不退回。
+    # 重试一旦发出就照常结束，即使期间发生清零也返回其结果。
     second = _attempt_forward(query_id, 2, deadline)
     attempts.append(second)
 
     if second["outcome"] == "response":
         result = "retry_ok" if second["status"] == 200 else "retry_failed"
         return {"query_id": query_id, "result": result, "status": second["status"],
-                "attempts": attempts, "budget": budget.state()}
+                "generation": generation, "attempts": attempts,
+                "budget": budget.state()}
     if second["outcome"] in ("timeout", "deadline"):
         return {"query_id": query_id, "result": "retry_timeout", "status": 504,
-                "attempts": attempts, "budget": budget.state()}
+                "generation": generation, "attempts": attempts,
+                "budget": budget.state()}
     return {"query_id": query_id, "result": "retry_bad_gateway", "status": 502,
-            "attempts": attempts, "budget": budget.state()}
+            "generation": generation, "attempts": attempts,
+            "budget": budget.state()}
 
 
 def _job_done(fut, job_id: str) -> None:
@@ -178,7 +198,9 @@ def index():
 def thumb_proxy():
     """同步代理入口（也是真实 GET 转发，可直接用 curl 验证），返回结构化结果。"""
     deadline = float(request.args.get("deadline", "1.5"))
-    result = _run_query(f"d-{uuid.uuid4().hex[:8]}", deadline)
+    # 轮次在网关受理这一刻确定，之后排队/转发都不改变归属
+    generation = budget.current_generation()
+    result = _run_query(f"d-{uuid.uuid4().hex[:8]}", deadline, generation)
     return jsonify(result), result["status"]
 
 
@@ -189,15 +211,18 @@ def create_queries():
     n = max(1, min(int(payload.get("concurrency", 1)), MAX_WORKERS))
     deadline = float(payload.get("deadline", 1.5))
     job_id = uuid.uuid4().hex
+    # 整批查询按受理时的轮次记账；即使还在线程池排队，清零也不改变归属
+    generation = budget.current_generation()
     with _lock:
         _jobs[job_id] = {"id": job_id, "concurrency": n, "deadline": deadline,
+                         "generation": generation,
                          "started_at": _now_iso(), "finished_at": None,
                          "query_results": None, "query_ids": []}
     query_ids = []
     for i in range(n):
         qid = f"q-{job_id[:6]}-{i + 1:02d}"
         query_ids.append(qid)
-        fut = _executor.submit(_run_query, qid, deadline)
+        fut = _executor.submit(_run_query, qid, deadline, generation)
         fut.add_done_callback(lambda f, j=job_id: _job_done(f, j))
     with _lock:
         _jobs[job_id]["query_ids"] = query_ids
@@ -223,6 +248,7 @@ def get_budget():
 
 @app.post("/api/budget/reset")
 def reset_budget():
+    """清零并开启新轮次：立即生效，不等待在途查询结束。"""
     budget.reset()
     return jsonify(budget.state())
 

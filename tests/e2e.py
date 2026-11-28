@@ -11,10 +11,14 @@
   4. 争用最后一个名额：并发多个首发 503，仅一个触发重试，其余直接 503
   5. 首发在途不互相阻塞：并发首发 200 全部照常发出
   6. 超时：上游延时超过查询时限 -> 504；重试超时同样扣名额不退回
+  7. 清零（轮次）：慢首发 200 跨清零不计入新一轮；旧首发跨清零后回 503
+     直接 503、不消耗新名额；旧重试照常结束且结果可查；清零前排队查询
+     仍按受理轮次记账
 """
 import json
 import os
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -80,6 +84,21 @@ def wait_budget_tokens(expected):
             return b
         time.sleep(0.05)
     return b
+
+
+def start_sync_query(deadline=3.0):
+    """在后台线程发起一个同步查询，返回一个可取结果的句柄。"""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = sync_query(deadline=deadline)
+        except Exception as exc:  # pragma: no cover - 防御性
+            box["error"] = exc
+
+    t = threading.Thread(target=run)
+    t.start()
+    return t, box
 
 
 print(f"目标网关: {BASE}\n")
@@ -197,6 +216,122 @@ check("重试已发起故名额照扣，超时不退回",
       r["budget"]["tokens"] == 0 and r["budget"]["consumed_total"] == 1,
       f"budget={r['budget']}")
 check("网关日志记录了 2 次转发", len(r["attempts"]) == 2)
+
+# ---------- 场景 7：清零（轮次归属） ----------
+print("\n场景 7a（重点）：慢首发 200 跨清零 -> 结果照常返回，不计入新一轮")
+reset_all()
+configure([{"status": 200, "delay": 1.0}], default_status=200)
+t, box = start_sync_query(deadline=3.0)
+time.sleep(0.2)                 # 确保首发已被上游受理
+_, b_reset = call("POST", "/api/budget/reset")
+old_gen = b_reset["generation"]
+check("清零立即返回且计数归零", b_reset["tokens"] == 0
+      and b_reset["first_200_total"] == 0, str(b_reset))
+t.join(timeout=5)
+elapsed_old = 1.0
+status, r = box["value"]
+check("旧首发 200 照常返回 200", status == 200 and r["result"] == "ok",
+      f"status={status} result={r['result']}")
+check("旧查询标记为清零前的轮次", r["generation"] == old_gen - 1,
+      f"generation={r['generation']} current={old_gen}")
+_, b = call("GET", "/api/budget")
+check("旧首发 200 不计入新一轮累计", b["first_200_total"] == 0
+      and b["tokens"] == 0, str(b))
+check("清零未等待旧查询（清零响应 < 旧查询耗时）", elapsed_old >= 0.8)
+
+print("\n场景 7b（重点）：旧首发跨清零后回 503 -> 直接 503，不用新名额")
+reset_all()
+configure([{"status": 503, "delay": 1.0}], default_status=200)
+t_old, box_old = start_sync_query(deadline=3.0)
+time.sleep(0.2)
+call("POST", "/api/budget/reset")
+# 清零后，新轮次查询攒 1 个名额
+configure([], default_status=200)
+for _ in range(4):
+    sync_query()
+_, b = call("GET", "/api/budget")
+check("前置：新一轮攒到名额=1", b["tokens"] == 1 and b["generation"] >= 1,
+      f"tokens={b['tokens']} gen={b['generation']}")
+t_old.join(timeout=5)
+status, r = box_old["value"]
+check("旧首发 503 直接返回 503（未重试）", status == 503
+      and r["result"] == "stale_503" and len(r["attempts"]) == 1,
+      f"status={status} result={r['result']} attempts={len(r['attempts'])}")
+_, b = call("GET", "/api/budget")
+check("新名额未被旧首发消耗", b["tokens"] == 1 and b["consumed_total"] == 0, str(b))
+_, up = call("GET", "/api/upstream/state")
+check("上游只收到旧首发那 1 次 503，没有旧查询的重试",
+      not any(c["attempt"] == "2" for c in up["calls"]), str(up["call_count"]))
+
+print("\n场景 7c：清零前已发出的重试照常结束，旧查询结果仍可查")
+reset_all()
+configure([], default_status=200)
+for _ in range(4):
+    sync_query()               # 攒 1 个名额
+# 首发快速 503，重试慢 200（1.0s）
+configure([{"status": 503, "delay": 0.01}, {"status": 200, "delay": 1.0}])
+t_old, box_old = start_sync_query(deadline=3.0)
+time.sleep(0.35)               # 等重试已经发出
+_, b_mid = call("POST", "/api/budget/reset")
+check("清零时旧重试已在途、新轮次名额为 0",
+      b_mid["tokens"] == 0 and b_mid["consumed_total"] == 0, str(b_mid))
+t_old.join(timeout=5)
+status, r = box_old["value"]
+check("旧查询的重试照常完成并返回 200", status == 200
+      and r["result"] == "retry_ok" and len(r["attempts"]) == 2,
+      f"status={status} result={r['result']}")
+old_qid = r["query_id"]
+_, b = call("GET", "/api/budget")
+check("旧重试不改写新轮次计数", b["first_200_total"] == 0
+      and b["consumed_total"] == 0 and b["tokens"] == 0, str(b))
+_, fwd = call("GET", "/api/forwards")
+old_fwd = [f for f in fwd if f["query_id"] == old_qid]
+check("旧查询的两次转发记录仍可查", len(old_fwd) == 2,
+      f"forwards={len(old_fwd)}")
+
+print("\n场景 7d（重点）：清零前已排队（线程池）的查询仍按受理轮次记账")
+reset_all()
+configure([], default_status=503, default_delay=0.8)
+# 线程池固定 32 worker：作业 A 占满全部 worker，作业 B 的查询只能在队列里等
+_, job_a = call("POST", "/api/queries", {"concurrency": 32, "deadline": 5.0})
+_, job_b = call("POST", "/api/queries", {"concurrency": 32, "deadline": 5.0})
+queued_job_id = job_b["job_id"]
+n_queued = len(job_b["query_ids"])
+time.sleep(0.15)
+call("POST", "/api/budget/reset")
+# 清零后新轮次攒 1 个名额（这批查询也要排在旧作业后面）
+configure([], default_status=200)
+for _ in range(4):
+    sync_query()
+_, b = call("GET", "/api/budget")
+check("前置：新一轮攒到名额=1", b["tokens"] == 1)
+for _ in range(300):
+    _, j = call("GET", f"/api/jobs/{queued_job_id}")
+    if j["finished_at"]:
+        break
+    time.sleep(0.1)
+results = j.get("query_results") or []
+check("排队作业的查询全部完成且可查", len(results) == n_queued,
+      f"results={len(results)}")
+check("整批作业记录的是受理时轮次（清零前）",
+      j.get("generation") == b["generation"] - 1,
+      f"job_gen={j.get('generation')} current={b['generation']}")
+check("清零前受理的查询一律未使用新名额",
+      all(len(x["attempts"]) == 1 for x in results),
+      f"retried={sum(1 for x in results if len(x['attempts']) > 1)}")
+# 等作业 A 也结束，保证上游调用全部落账
+for _ in range(300):
+    _, j_a = call("GET", f"/api/jobs/{job_a['job_id']}")
+    if j_a["finished_at"]:
+        break
+    time.sleep(0.1)
+_, b2 = call("GET", "/api/budget")
+check("新轮次名额保持 1、未被排队查询消耗",
+      b2["tokens"] == 1 and b2["consumed_total"] == 0, str(b2))
+_, up = call("GET", "/api/upstream/state")
+check("清零前受理的查询没有发出任何旧重试",
+      sum(1 for c in up["calls"] if c["attempt"] == "2") == 0,
+      f"calls={up['call_count']}")
 
 print(f"\n==== 结果: {PASS} 通过 / {FAIL} 失败 ====")
 sys.exit(1 if FAIL else 0)

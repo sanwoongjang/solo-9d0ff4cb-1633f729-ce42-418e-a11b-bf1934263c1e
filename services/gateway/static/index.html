@@ -48,7 +48,7 @@
 <body>
 <header>
   <h1>缩略图网关 · 共享重试名额试验台</h1>
-  <p>Flask 代理真实 HTTP 转发 ｜ 首发每 4 次 200 补 1 名额 ｜ 名额上限 2 ｜ 首发 503 有名额才重试一次 ｜ 首发与重试共用查询时限</p>
+  <p>Flask 代理真实 HTTP 转发 ｜ 首发每 4 次 200 补 1 名额 ｜ 名额上限 2 ｜ 首发 503 有名额才重试一次 ｜ 首发与重试共用查询时限 ｜ 按受理轮次记账，清零立即生效</p>
 </header>
 
 <div class="wrap">
@@ -72,6 +72,7 @@
       <h2>② 共享重试名额</h2>
       <div class="big" id="tokens">–</div>
       <div class="kv" style="margin-top:6px">
+        <span class="muted">当前轮次</span><b id="gen">–</b>
         <span class="muted">首发200累计</span><b id="f200">–</b>
         <span class="muted">已补名额</span><b id="refilled">–</b>
         <span class="muted">已消耗</span><b id="consumed">–</b>
@@ -97,7 +98,7 @@
     <div class="card">
       <h2>④ 查询结果（作业轮询）</h2>
       <div class="scroll"><table id="jobTable">
-        <thead><tr><th>查询ID</th><th>结果</th><th>HTTP</th><th>转发次数</th><th>各次(状态/耗时/上游序号)</th></tr></thead>
+        <thead><tr><th>查询ID</th><th>轮次</th><th>结果</th><th>HTTP</th><th>转发次数</th><th>各次(状态/耗时/上游序号)</th></tr></thead>
         <tbody></tbody>
       </table></div>
     </div>
@@ -131,6 +132,7 @@ function tag(text, cls) { return `<span class="tag ${cls}">${text}</span>`; }
 function resultTag(r) {
   const map = { ok:["t-ok","首发200"], retry_ok:["t-retry","重试成功"],
     no_token_503:["t-503","无名额·503"], retry_failed:["t-503","重试仍失败"],
+    stale_503:["t-503","清零前旧503"],
     timeout:["t-504","首发超时"], retry_timeout:["t-504","重试超时"],
     deadline_before_retry:["t-504","到期未重试"], bad_gateway:["t-err","连接失败"],
     retry_bad_gateway:["t-err","重试连接失败"], passthrough:["t-err","状态透传"] };
@@ -155,7 +157,7 @@ async function saveConfig() {
 async function resetUpstream() {
   await api("/api/upstream/reset", {method:"POST"}); refreshAll(); msg("上游计数已重置");
 }
-async function resetBudget() { await api("/api/budget/reset", {method:"POST"}); refreshAll(); msg("名额已清零"); }
+async function resetBudget() { await api("/api/budget/reset", {method:"POST"}); refreshAll(); msg("名额已清零（立即生效，不等待在途查询）"); }
 async function resetLogs() { await api("/api/forwards/reset", {method:"POST"}); refreshAll(); msg("转发日志已清空"); }
 
 async function runQueries() {
@@ -173,7 +175,7 @@ async function runQueries() {
         const results = job.query_results || [];
         const tb = $("jobTable").querySelector("tbody");
         tb.innerHTML = results.map(r => `<tr>
-          <td>${r.query_id}</td><td>${resultTag(r.result)}</td><td>${r.status}</td>
+          <td>${r.query_id}</td><td>${r.generation ?? "–"}</td><td>${resultTag(r.result)}</td><td>${r.status}</td>
           <td>${r.attempts.length}</td>
           <td>${r.attempts.map(a => `${a.attempt===1?"首发":"重试"}:${a.status ?? a.outcome}/${(a.elapsed??0).toFixed(3)}s/上游#${a.upstream_seq ?? "–"}`).join(" ｜ ")}</td>
         </tr>`).join("");
@@ -187,6 +189,7 @@ async function runQueries() {
 function renderBudget(partial) {
   api("/api/budget").then(b => {
     $("tokens").textContent = b.tokens + " / " + b.max_tokens;
+    $("gen").textContent = b.generation;
     $("f200").textContent = b.first_200_total;
     $("refilled").textContent = b.refilled_total;
     $("consumed").textContent = b.consumed_total;
